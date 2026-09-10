@@ -59,14 +59,16 @@ Env vars in `.env.local` (and `.env.example` committed with blanks):
 NEXT_PUBLIC_SUPABASE_URL=
 NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
 SUPABASE_SECRET_KEY=sb_secret_...
-GOOGLE_SERVICE_ACCOUNT_EMAIL=
-GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY=  # wrap in quotes, preserve literal \n
-GOOGLE_ROOT_FOLDER_ID=               # /ijst/ root folder ID
+GOOGLE_DRIVE_OWNER_EMAIL=              # bootstrap Gmail (for reference/docs; not read at runtime)
+GOOGLE_OAUTH_CLIENT_ID=
+GOOGLE_OAUTH_CLIENT_SECRET=
+GOOGLE_OAUTH_REFRESH_TOKEN=            # captured once via scripts/get-refresh-token.ts
+GOOGLE_ROOT_FOLDER_ID=                 # /ijst/ root folder ID in the bootstrap Gmail's My Drive
 TZ=Asia/Jerusalem
 ```
 
 - `SUPABASE_SECRET_KEY` bypasses RLS. Server-only. Never in `NEXT_PUBLIC_*`.
-- `GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY` needs `\n` preserved; code does `.replace(/\\n/g, '\n')`.
+- `GOOGLE_OAUTH_REFRESH_TOKEN` is a long-lived credential — treat it like a password. Server-only, never in `NEXT_PUBLIC_*`. If it ever leaks or is revoked, re-run scripts/get-refresh-token.ts to mint a new one.
 
 **Supabase dashboard config:**
 - Region: Central EU (Frankfurt).
@@ -127,15 +129,19 @@ ijs-app/
 
 ## 6. Google Drive integration model
 
-**Single service account owns all files** in its own Drive (15GB free).
-Bootstrap Gmail account → GCP project → service account → JSON key.
+Bootstrap Gmail owns all files in its own My Drive (15GB free). The server authenticates to Drive via OAuth 2.0: a one-time consent flow captures a refresh token, which the server exchanges for short-lived access tokens on every Drive call.
 
-**Access model:**
-- All uploads/downloads happen server-side using the service account.
-- Staff get **direct Drive access** via programmatic per-folder sharing (recommended: **per-subject folder** sharing so instructors only see their subject's folders + General; admins get access to everything).
-- Photo folders are **admin-only** for Drive access — instructors view photos only through the app.
-- `staff.google_email` column stores the Gmail to share with (falls back to `login_email` if same).
-- Reconciliation: when staff/subjects change, an admin action re-syncs Drive permissions to match the DB.
+Why not a service account: as of April 15, 2025, newly created service accounts cannot own Drive items and no longer receive the 15GB storage grant — service accounts now effectively require a paid Google Workspace Shared Drive. OAuth against a personal Gmail preserves the original architecture (files owned by a single controlled account, 15GB free, per-folder sharing via the Drive permissions API) with no ongoing cost.
+
+Access model:
+
+All uploads/downloads happen server-side, authenticated as the bootstrap Gmail via OAuth.
+Staff get direct Drive access via programmatic per-folder sharing (per-subject folder for instructors + General; admins get access to everything).
+Photo folders are admin-only for Drive access — instructors view photos only through the app.
+staff.google_email stores the Gmail to share with (falls back to login_email).
+Reconciliation: when staff/subjects change, an admin action re-syncs Drive permissions to match the DB.
+
+OAuth consent screen must be set to "In Production" (unverified is fine) — Testing-mode refresh tokens expire after 7 days. Since we authorize exactly one account (the bootstrap Gmail), we sit under the 100-user personal-use exemption and don't need Google's formal verification. The bootstrap Gmail clicks through one "unverified app" warning during the initial consent flow.
 
 **Folder layout in Drive (cohort-scoped at top level):**
 ```
