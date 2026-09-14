@@ -32,7 +32,7 @@ gifted students studying two of four subjects (Chemistry, Math, Physics, CS).
 | Bundler          | Turbopack (default in Next 16)                                         |
 | Hosting          | Vercel (Hobby tier)                                                    |
 | Database + Auth  | Supabase (Postgres, magic-link auth, RLS)                              |
-| File storage     | Google Drive via single service account                                |
+| File storage     | Google Drive via bootstrap Gmail (OAuth 2.0, `drive.file` scope)       |
 | UI kit           | shadcn/ui — Radix UI variant, **Nova** preset (Lucide icons, Geist font) |
 | Styling          | Tailwind CSS                                                           |
 | Forms            | React Hook Form + Zod                                                  |
@@ -78,6 +78,7 @@ TZ=Asia/Jerusalem
 - Auth: magic-link email only, email confirmation disabled.
 - Site URL + Redirect URLs: `http://localhost:3000` for dev; add Vercel URL for prod.
 - **Signup model: invite-only.** No self-signup flow. Admin invites new staff by adding them via Supabase auth; auth trigger provisions their `staff` row with `is_active = true` and no role. Admin then assigns role via `/admin/staff`.
+- **Data API grants: explicit and inherited.** Because "Auto-expose new tables" is off, new tables receive zero grants to the API roles by default — including `service_role`. Migration `<timestamp>_grant_api_roles.sql` sets `ALTER DEFAULT PRIVILEGES` on `public` so future tables automatically get `ALL` for `service_role` and `SELECT/INSERT/UPDATE/DELETE` for `authenticated`. `anon` gets nothing (invite-only app). RLS still gates row visibility for `authenticated`; `service_role` bypasses RLS as usual. **Consequence:** new migrations don't need per-table `GRANT` statements, but any migration that creates a new schema, or that changes grants explicitly, needs to remember this.
 
 **SMTP:** built-in Supabase email OK for dev testing. Switch to Resend (or Brevo if no domain) before onboarding staff.
 
@@ -108,20 +109,30 @@ ijs-app/
 │   │   ├── login/page.tsx
 │   │   ├── auth/callback/route.ts
 │   │   └── api/
-│   │       ├── upload/route.ts         # all Drive uploads flow here
-│   │       └── photos/[type]/[id]/route.ts  # photo proxy
+│   │       ├── upload/route.ts         # all Drive uploads flow here (Phase 3 remainder)
+│   │       └── photos/[type]/[id]/route.ts  # photo proxy (Phase 3 remainder)
 │   ├── components/ui/                  # shadcn components
 │   └── lib/
-│       └── supabase/
-│           ├── client.ts               # browser (RCC)
-│           ├── server.ts               # RSC / Server Actions / Route Handlers
-│           ├── admin.ts                # bypasses RLS (scripts, server-only)
-│           └── middleware.ts           # updateSession() helper (regular file, name kept for clarity)
+│       ├── supabase/
+│       │   ├── client.ts               # browser (RCC)
+│       │   ├── server.ts               # RSC / Server Actions / Route Handlers
+│       │   ├── admin.ts                # bypasses RLS (scripts, server-only)
+│       │   └── middleware.ts           # updateSession() helper (regular file, name kept for clarity)
+│       └── drive/
+│           ├── client.ts               # googleapis OAuth client singleton
+│           ├── log.ts                  # drive_sync_log writer
+│           ├── operations.ts           # createDriveFolder, trashDriveFile, sanitizeDriveName
+│           ├── folders.ts              # ensureCohortFolders / ensureCampFolder / ensureCampSubjectFolder / ensureTaskFolder
+│           └── index.ts                # barrel exports
 ├── scripts/
+│   ├── get-refresh-token.ts            # one-time OAuth consent flow
+│   ├── bootstrap-drive-root.ts         # creates /ijst/ root in bootstrap Gmail's Drive
 │   └── import-students.ts              # CLI student importer
 ├── supabase/
 │   └── migrations/
-│       └── <timestamp>_initial_schema.sql   # Phase 1 schema (locked)
+│       ├── <timestamp>_initial_schema.sql              # Phase 1 schema (locked)
+│       ├── <timestamp>_grant_api_roles.sql             # Explicit API-role grants + default privs
+│       └── <timestamp>_drive_sync_log_entity_id_to_text.sql  # see §8.9
 └── DECISIONS.md
 ```
 
@@ -142,6 +153,10 @@ staff.google_email stores the Gmail to share with (falls back to login_email).
 Reconciliation: when staff/subjects change, an admin action re-syncs Drive permissions to match the DB.
 
 OAuth consent screen must be set to "In Production" (unverified is fine) — Testing-mode refresh tokens expire after 7 days. Since we authorize exactly one account (the bootstrap Gmail), we sit under the 100-user personal-use exemption and don't need Google's formal verification. The bootstrap Gmail clicks through one "unverified app" warning during the initial consent flow.
+
+OAuth scope: drive.file (non-sensitive). The app can only see and modify files it creates itself; this is fine because every folder and file in /ijst/ is created by the server. Consequence: the /ijst/ root folder must be created programmatically (via scripts/bootstrap-drive-root.ts), not manually in the Drive web UI, or the app cannot see it.
+
+Why not the broader drive scope: as of 2025–2026, Google Cloud Console blocks publishing the restricted drive scope to Production without a formal 3–5 day verification review, even for personal-use apps under the 100-user exemption. drive.file is non-sensitive and publishable without review. Since §6's model routes all writes through /api/upload, the app never needs to see files it didn't create.
 
 **Folder layout in Drive (cohort-scoped at top level):**
 ```
@@ -164,13 +179,21 @@ OAuth consent screen must be set to "In Production" (unverified is fine) — Tes
 - Staff photos are **also cohort-scoped** — turnover (especially of junior staff) is high enough that yearly folders serve as the historical staff record. Old-year folders become the archive.
 - Subfolders created lazily; IDs cached in `cohorts.*_folder_id`, `camps.drive_folder_id`, `camp_subject_folders.drive_folder_id`, `tasks.drive_folder_id`.
 
+**Task folder placement (v1 default, set in `ensureTaskFolder`):**
+- Task with `camp_id` + `subject` → placed inside that camp's per-subject folder
+- Task with `camp_id` only → placed directly inside the camp folder
+- Task with neither → placed in the current cohort's `general/` folder
+- Folder name: `Task - {sanitized title}`. Name collisions are harmless; the Drive folder ID is the identity, not the name.
+
 **All uploads flow through one route:** `POST /api/upload`.
 
 **All Drive API calls logged to `drive_sync_log` table** (op, entity, status, error).
 
-**Photo serving:** photos are proxied via `GET /api/photos/[type]/[id]` — server checks RLS, fetches from Drive via service account, returns image with `Cache-Control: private, max-age=3600`. Cache busting via `?v=<updated_at>` query param when a photo is replaced.
+**Race-safe lazy creation:** every ensurer follows the pattern *check DB cache → create in Drive → conditionally persist ID via `UPDATE ... WHERE col IS NULL` or unique-constraint insert → if the race is lost, trash the orphan Drive folder and return the winner's ID*. No advisory locks needed at this scale.
 
-**Future migration path:** if the program adopts Google Workspace, migrate files to a Shared Drive with a one-time script updating `drive_file_id` in the DB.
+**Photo serving:** photos are proxied via `GET /api/photos/[type]/[id]` — server checks RLS, fetches from Drive via the OAuth client, returns image with `Cache-Control: private, max-age=3600`. Cache busting via `?v=<updated_at>` query param when a photo is replaced.
+
+**Future migration path:** if the program adopts Google Workspace, migrate to a Shared Drive with a one-time script that re-parents existing folders under the Shared Drive root; `drive_file_id` values stay valid (Drive file IDs don't change on move).
 
 ---
 
@@ -487,8 +510,11 @@ CREATE UNIQUE INDEX cohorts_only_one_current
 
 ```
 drive_sync_log:
-  id, operation, entity_type, entity_id, drive_file_id, status,
-  error_message, created_at
+  id, operation, entity_type,
+  entity_id text nullable,          -- text, not uuid: some entities key by
+                                    -- int year (cohorts) or composite string
+                                    -- ("<campId>:<subject>" for camp_subject_folders)
+  drive_file_id, status, error_message, created_at
 
 drive_permission_state:
   id, folder_id, google_email, permission_id (from Drive API), role, synced_at
@@ -496,6 +522,9 @@ drive_permission_state:
 ```
 
 Admin-only visibility. Used for debugging and reconciliation.
+
+- Changed `entity_id` from `uuid` to `text` in migration `<timestamp>_drive_sync_log_entity_id_to_text.sql`. Original spec assumed all entities had UUID PKs; in practice, cohorts key on int year and `camp_subject_folders` ops key on a composite. UUIDs still round-trip as text so nothing else needed to change.
+- `logDriveOp` swallows insert failures (prints to stderr) — logging must never break a caller's Drive operation.
 
 ### 8.10 Attendance (design pending)
 
@@ -525,14 +554,16 @@ Two Postgres helper functions read from `auth.uid()`:
 
 **RLS enabled on every table** (verify via the "Automatic RLS" project setting + explicit `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` in migrations).
 
+- **Grants ≠ RLS.** `service_role` bypasses RLS *policies* but still needs table-level `GRANT`s. If a table ever shows "permission denied for table X" (code 42501) from the admin client, it's a missing grant, not a policy bug. See §3.
+
 ---
 
 ## 10. Implementation phases (progress + remaining)
 
-- ✅ **Phase 0** — Infrastructure setup (Supabase project, GCP setup pending, Next.js scaffold, shadcn init, env vars)
-- ✅ **Phase 1** — Database schema & RLS: initial migration written (`supabase/migrations/<timestamp>_initial_schema.sql`). Covers all §8 tables except attendance (§8.10). Ready to `db push`.
+- ✅ **Phase 0** — Infrastructure setup (Supabase project, GCP project + OAuth client + refresh token + root Drive folder, Next.js scaffold, shadcn init, env vars)
+- ✅ **Phase 1** — Database schema & RLS: initial migration written (`supabase/migrations/<timestamp>_initial_schema.sql`). Covers all §8 tables except attendance (§8.10). Applied.
 - ✅ **Phase 2** — Auth + app shell (`/login`, `/auth/callback`, protected home, sign out)
-- ⏳ **Phase 3** — Drive wrapper + permission management (incl. cohort folder lazy creation, photo proxy route)  ← **NEXT**
+- 🟡 **Phase 3 (partial)** — Drive wrapper + lazy folder creation: `src/lib/drive/` (client, log, operations, folders, index) implemented and smoke-tested end-to-end against real Drive + Supabase (cohort tree created, IDs cached, race-safe on concurrent calls). Two follow-up migrations applied: `_grant_api_roles.sql` and `_drive_sync_log_entity_id_to_text.sql`. **Deferred to next session:** `POST /api/upload` and `GET /api/photos/[type]/[id]` proxy. Permission-management (Drive sharing per staff/subject) explicitly out of scope for v1 — server-only access model, staff view via app not direct Drive.
 - ⏳ **Phase 4** — Students + notes (incl. CLI import script)
 - ⏳ **Phase 5** — Camps + tasks + attachments
 - ⏳ **Phase 6** — Hours + camp attendance + XLSX export
@@ -572,4 +603,4 @@ Two Postgres helper functions read from `auth.uid()`:
 
 ---
 
-*Last updated: end of Phase 1 session. Initial schema migration written and ready to apply. All §8 tables locked except attendance (§8.10). Next session: Phase 3 — Drive wrapper + permission management + photo proxy route.*
+*Last updated: end of Phase 3 code session — Drive wrapper (`src/lib/drive/`) implemented and verified against real Drive + Supabase (six-folder cohort tree created for 2026, IDs cached in `cohorts` row). Two follow-up migrations shipped: explicit API-role grants (needed because "Auto-expose new tables" is off) and `drive_sync_log.entity_id` widened from `uuid` to `text` (cohort/camp-subject entities don't have UUID keys). Task folder placement rule locked in §6. Upload route and photo proxy deferred to next Phase 3 session.*

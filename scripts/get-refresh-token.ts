@@ -4,7 +4,7 @@ import http from 'node:http';
 const CLIENT_ID = process.env.GOOGLE_OAUTH_CLIENT_ID;
 const CLIENT_SECRET = process.env.GOOGLE_OAUTH_CLIENT_SECRET;
 const REDIRECT_URI = 'http://localhost:53682/oauth2callback';
-const SCOPE = 'https://www.googleapis.com/auth/drive';
+const SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const PORT = 53682;
 
 if (!CLIENT_ID || !CLIENT_SECRET) {
