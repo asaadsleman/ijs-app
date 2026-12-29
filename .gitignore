@@ -10,6 +10,9 @@
 !.yarn/releases
 !.yarn/versions
 
+students.csv
+students-photo-report-*.csv
+
 # testing
 /coverage
 

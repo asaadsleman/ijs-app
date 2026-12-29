@@ -1,5 +1,5 @@
 // src/lib/drive/index.ts
-export { getDriveClient, getRootFolderId } from "./client";
+export { getDriveClient, getRootFolderId, getDriveAccessToken } from "./client";
 export {
   createDriveFolder,
   trashDriveFile,

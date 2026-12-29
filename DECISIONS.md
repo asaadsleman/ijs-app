@@ -44,6 +44,7 @@ gifted students studying two of four subjects (Chemistry, Math, Physics, CS).
 | XLSX I/O         | SheetJS (`xlsx`)                                                       |
 | Image processing | sharp (server-side resize before Drive upload)                         |
 | Drive SDK        | `googleapis` npm package (server-only)                                 |
+| CLI env loading  | dotenv (dev dep; scripts only — Next.js loads its own env)             |
 | Package manager  | pnpm                                                                   |
 | Node runtime     | Node.js 20+                                                            |
 
@@ -80,6 +81,8 @@ TZ=Asia/Jerusalem
 - **Signup model: invite-only.** No self-signup flow. Admin invites new staff by adding them via Supabase auth; auth trigger provisions their `staff` row with `is_active = true` and no role. Admin then assigns role via `/admin/staff`.
 - **Data API grants: explicit and inherited.** Because "Auto-expose new tables" is off, new tables receive zero grants to the API roles by default — including `service_role`. Migration `<timestamp>_grant_api_roles.sql` sets `ALTER DEFAULT PRIVILEGES` on `public` so future tables automatically get `ALL` for `service_role` and `SELECT/INSERT/UPDATE/DELETE` for `authenticated`. `anon` gets nothing (invite-only app). RLS still gates row visibility for `authenticated`; `service_role` bypasses RLS as usual. **Consequence:** new migrations don't need per-table `GRANT` statements, but any migration that creates a new schema, or that changes grants explicitly, needs to remember this.
 
+**CLI script env loading:** Next.js auto-loads `.env.local` at build/dev time; standalone `tsx` scripts do not. Every CLI script imports `scripts/load-env.ts` as its first import so env vars are populated before any other module (e.g. the Supabase admin client) reads `process.env`. This has to be a *separate module* imported first, not an inline `dotenv.config()` call — ESM hoists all imports above top-level code, so inline dotenv runs too late.
+
 **SMTP:** built-in Supabase email OK for dev testing. Switch to Resend (or Brevo if no domain) before onboarding staff.
 
 ---
@@ -101,38 +104,55 @@ TZ=Asia/Jerusalem
 ```
 ijs-app/
 ├── src/
-│   ├── proxy.ts                        # session refresh + auth gating
+│   ├── proxy.ts                                # session refresh + auth gating
 │   ├── app/
 │   │   ├── layout.tsx
-│   │   ├── page.tsx                    # home (redirects to /login if unauthed)
+│   │   ├── page.tsx                            # home (redirects to /login if unauthed)
 │   │   ├── sign-out-button.tsx
 │   │   ├── login/page.tsx
 │   │   ├── auth/callback/route.ts
+│   │   ├── students/
+│   │   │   ├── page.tsx                        # roster (Hebrew/RTL, cohort + status filters, name search)
+│   │   │   ├── students-table.tsx              # client component
+│   │   │   └── [id]/page.tsx                   # read-only detail
+│   │   ├── camps/
+│   │   │   ├── page.tsx                        # list grouped by month (Asia/Jerusalem)
+│   │   │   ├── camps-filters.tsx               # client component (cohort + upcoming/past/all)
+│   │   │   └── [id]/page.tsx                   # read-only detail
 │   │   └── api/
-│   │       ├── upload/route.ts         # all Drive uploads flow here (Phase 3 remainder)
-│   │       └── photos/[type]/[id]/route.ts  # photo proxy (Phase 3 remainder)
-│   ├── components/ui/                  # shadcn components
+│   │       ├── upload/route.ts                 # Phase 5B remainder (built with tasks; also fills Phase 3 remainder)
+│   │       └── photos/[type]/[id]/route.ts     # deferred to photo UI (v1.1)
+│   ├── components/ui/                          # shadcn components
 │   └── lib/
 │       ├── supabase/
-│       │   ├── client.ts               # browser (RCC)
-│       │   ├── server.ts               # RSC / Server Actions / Route Handlers
-│       │   ├── admin.ts                # bypasses RLS (scripts, server-only)
-│       │   └── middleware.ts           # updateSession() helper (regular file, name kept for clarity)
-│       └── drive/
-│           ├── client.ts               # googleapis OAuth client singleton
-│           ├── log.ts                  # drive_sync_log writer
-│           ├── operations.ts           # createDriveFolder, trashDriveFile, sanitizeDriveName
-│           ├── folders.ts              # ensureCohortFolders / ensureCampFolder / ensureCampSubjectFolder / ensureTaskFolder
-│           └── index.ts                # barrel exports
+│       │   ├── client.ts                       # browser (RCC)
+│       │   ├── server.ts                       # RSC / Server Actions / Route Handlers
+│       │   ├── admin.ts                        # bypasses RLS (scripts, server-only)
+│       │   └── middleware.ts                   # updateSession() helper
+│       ├── drive/
+│       │   ├── client.ts
+│       │   ├── log.ts
+│       │   ├── operations.ts
+│       │   ├── folders.ts
+│       │   └── index.ts
+│       ├── students/
+│       │   ├── labels.ts                       # Subject / Gender Hebrew maps (forward)
+│       │   └── queries.ts                      # + listCohortYears / getCurrentCohortYear (colocated for now — see §11)
+│       └── camps/
+│           ├── labels.ts                       # CampType / Cluster Hebrew maps
+│           └── queries.ts
 ├── scripts/
-│   ├── get-refresh-token.ts            # one-time OAuth consent flow
-│   ├── bootstrap-drive-root.ts         # creates /ijst/ root in bootstrap Gmail's Drive
-│   └── import-students.ts              # CLI student importer
+│   ├── get-refresh-token.ts                    # one-time OAuth consent flow
+│   ├── bootstrap-drive-root.ts                 # creates /ijst/ root in bootstrap Gmail's Drive
+│   ├── load-env.ts                             # loads .env.local for CLI (ESM-safe; imported first by every script)
+│   ├── import-students.ts                      # reconciling per-cohort import
+│   └── import-camps.ts                         # reconciling per-cohort import
 ├── supabase/
 │   └── migrations/
 │       ├── <timestamp>_initial_schema.sql              # Phase 1 schema (locked)
 │       ├── <timestamp>_grant_api_roles.sql             # Explicit API-role grants + default privs
-│       └── <timestamp>_drive_sync_log_entity_id_to_text.sql  # see §8.9
+│       ├── <timestamp>_drive_sync_log_entity_id_to_text.sql  # see §8.9
+│       └── <timestamp>_add_camps_camp_code.sql         # stable identity for camps importer (§8.3)
 └── DECISIONS.md
 ```
 
@@ -210,12 +230,15 @@ Why not the broader drive scope: as of 2025–2026, Google Cloud Console blocks 
 - **Timestamps:** always store UTC in Postgres, render in `Asia/Jerusalem`.
 - **Derived data (homework pre-creation, subject-change backfill):** implemented as **server-side functions** called from server actions, not DB triggers. Trade-off accepted: only the app can insert homeworks / change subjects, so "impossible to forget" isn't needed. Wins: testability, straightforward RLS, simpler migrations.
 - **Cross-table CHECK-style validations (e.g. `camp_attendance_days.attendance_date` within the parent camp's date range):** enforced at the **app layer via Zod**, not via triggers.
+- **CSV seed files ship with UTF-8 BOM (`EF BB BF`).** Browser downloads to Windows filesystems retranscode BOM-less UTF-8 to Latin-1 en route to disk, silently corrupting Hebrew headers (`ק` → `×§`). Both importers strip BOMs on read (papaparse handles this automatically), so the BOM is a Windows-safety measure not a parser requirement. Verify any seed CSV with `file <name>.csv` → `UTF-8 (with BOM) text`. Don't preview seed CSVs in Excel without a BOM — Excel guesses Latin-1.
+- **CSV importer semantics are reconciling per-cohort, all-or-nothing.** Any row-level validation failure, duplicate identity key within the CSV, or duplicate column header aborts the run before any writes. Row-level errors are reported with a hint (identity fields from the row) so the operator can locate the offender in the source file. Deactivation is soft (`is_active = false` for students; `deleted_at = now()` for camps). Every importer supports `--dry-run` which prints the full plan without writing.
 
 ---
 
 ## 8. Locked data-model decisions
 
 **Schema is now implemented in `supabase/migrations/<timestamp>_initial_schema.sql`.**
+Migrations shipped since: `_grant_api_roles.sql`, `_drive_sync_log_entity_id_to_text.sql`, `_add_camps_camp_code.sql`.
 This section remains the human-readable spec; the SQL is the source of truth.
 
 ### 8.1 Staff
@@ -256,7 +279,7 @@ students:
   school            text nullable
   health_notes      text nullable
   other_programs   text nullable  (freeform)
-  important_info    text nullable  (freeform, "important info to know/remember")
+  important_info    text nullable  (freeform, "important info to know/remember"; UI label: "הערות כלליות")
   drive_photo_id    text nullable  (photo lives in /ijst/{cohort_year}/photos/students/)
   subject_a         enum
   subject_b         enum
@@ -272,12 +295,15 @@ students:
 - **No mid-year joins** — see foundational principle in §7.
 - Subject A vs B are **truly equal** — no "primary/secondary." Special cases go in `important_info`.
 - Subject pair can theoretically change during year (rare); triggers backfill of open homework submissions (see §8.6).
+- **Importer match key (reconciling):** normalized `(first_name, last_name, phone)` triplet within `cohort_year`. Phone normalization: strip non-digits; if result is 9 digits starting with `5`, prepend `0`. Rows in DB not in CSV → `is_active = false`. Missing phone in CSV → hard reject (identity ambiguous).
+- **Photo report:** the importer emits `students-photo-report-<year>-<stamp>.csv` mapping student_id → photo filename from the `תמונה` column, for future photo reconciliation (v1.1).
 
 ### 8.3 Camps
 
 ```
 camps:
   id                uuid pk
+  camp_code         text nullable     (stable per-cohort identity for the bulk importer; see below)
   name              text
   camp_type         enum('study_day','regular','split','closing')
   subject           enum nullable  (required iff type='split')
@@ -296,6 +322,13 @@ camps:
     type IN ('regular','closing') → subject IS NULL AND cluster IS NULL
 ```
 
+**Partial unique index for camp_code:**
+```sql
+CREATE UNIQUE INDEX camps_cohort_code_unique
+  ON camps (cohort_year, camp_code)
+  WHERE camp_code IS NOT NULL AND deleted_at IS NULL;
+```
+
 ```
 camp_subject_folders:
   id, camp_id, subject, drive_folder_id
@@ -304,6 +337,9 @@ camp_subject_folders:
 Per-subject subfolder within each camp folder in Drive. Created lazily.
 
 - Camps are **date-based only**, no times. Session-level times will live on `camp_sessions` (attendance work, deferred).
+- **`camp_code` provides stable identity for the reconciling bulk importer.** Human-readable (e.g. `2026-09-A`, `2027-01-chem`, `2027-06-closing`). Treat as immutable — the display `name` can change freely, but the code is the match key for upserts. Changing a code creates a new conceptual camp and orphans dependent data. The partial index excludes soft-deleted rows, so a re-import with a previously-deactivated code triggers **reactivation** (clear `deleted_at`, apply new fields) rather than blocking on the unique constraint.
+- **Importer match key (reconciling):** `(cohort_year, camp_code)`. Five-bucket plan: Insert / Update / Reactivate / Unchanged / Deactivate. Deactivation = `deleted_at = now()`. Codeless existing rows are skipped from matching.
+- **No manual camp create/edit UI in v1.** The CSV re-import is the only correction path. Reconsider once admins request it.
 
 ### 8.4 Notes
 
@@ -327,8 +363,26 @@ CREATE UNIQUE INDEX student_notes_unique_active
 
 - Text only. **No attachments.**
 - Scoped to camp context only. General student observations go in `students.important_info`.
-- Up to 2 notes per student per camp (one per subject).
-- App layer uses `INSERT ... ON CONFLICT (student_id, camp_id, subject) WHERE deleted_at IS NULL DO UPDATE ...` for create-or-edit semantics.
+- Up to 2 notes per student per camp (one per subject) — only materializes on `regular`/`closing` camps, and only admins see both slots.
+
+**Note-slot model.** A "slot" is a `(student, subject)` pair eligible for a note at a given camp. The camp type decides which slots exist; a slot is either empty or filled with one active note.
+
+| Camp type | Slots per active student in cohort |
+| --- | --- |
+| `split` | one, subject = `camp.subject` — only for students whose `subject_a` or `subject_b` matches |
+| `study_day`, cluster A | one, subject = `student.subject_a` |
+| `study_day`, cluster B | one, subject = `student.subject_b` |
+| `regular` / `closing` | two: `(s, s.subject_a)` and `(s, s.subject_b)` |
+
+Instructor view = slots filtered to `slot.subject = instructor_subject()`. Admin view = all slots. RLS on `students` already hides students whose subjects don't match the instructor, so for most camp types the slot filter is cosmetic; for `study_day` where the cluster subject doesn't match the viewer's teaching subject, the filter drops rows that RLS lets through.
+
+**Edit / soft-delete permission:** `author_id` or admin only. Enforced in `upsertNote` / `softDeleteNote` server actions (not via RLS, to avoid tightening the existing instructor UPDATE policy). RLS still gates visibility.
+
+**Authoring surfaces:**
+- `/camps/[id]` — primary. Mobile-first list split into "still to write" (collapsed) and "written" (collapsed), inline textarea editor on tap.
+- `/students/[id]` — read-only history, sorted by camp start_date desc.
+
+**Create-or-edit:** lookup-then-write (not Postgres `ON CONFLICT`), because the authorization check needs the existing row's `author_id`. The race window (two staff writing the same slot in the same instant) is accepted; the partial unique index will reject the second insert and the user retries. In a 100-student / 11-staff program this is a non-issue.
 
 ### 8.5 Tasks
 
@@ -548,6 +602,7 @@ Two Postgres helper functions read from `auth.uid()`:
 - Instructors on `hours_entries` / `camp_attendance_days` / `hours_exports`: own rows only.
 - `drive_sync_log`, `drive_permission_state`: admin-only.
 - `cohorts`: SELECT for any authenticated staff (needed for current-year lookups); writes admin-only.
+- `camps`: SELECT for any authenticated staff (needed for camp lookups from tasks/notes/hours); writes admin-only.
 - `staff`: SELECT for any authenticated (roster visible); writes admin-only.
 
 **Task-visibility rule is duplicated across `tasks`, `task_assignees`, `task_attachments` policies.** Acceptable for v1 (small data, small team). If the rule ever gains a fifth clause or a fourth table needs it, refactor to a `can_see_task(task_id)` `SECURITY DEFINER` helper.
@@ -563,12 +618,17 @@ Two Postgres helper functions read from `auth.uid()`:
 - ✅ **Phase 0** — Infrastructure setup (Supabase project, GCP project + OAuth client + refresh token + root Drive folder, Next.js scaffold, shadcn init, env vars)
 - ✅ **Phase 1** — Database schema & RLS: initial migration written (`supabase/migrations/<timestamp>_initial_schema.sql`). Covers all §8 tables except attendance (§8.10). Applied.
 - ✅ **Phase 2** — Auth + app shell (`/login`, `/auth/callback`, protected home, sign out)
-- 🟡 **Phase 3 (partial)** — Drive wrapper + lazy folder creation: `src/lib/drive/` (client, log, operations, folders, index) implemented and smoke-tested end-to-end against real Drive + Supabase (cohort tree created, IDs cached, race-safe on concurrent calls). Two follow-up migrations applied: `_grant_api_roles.sql` and `_drive_sync_log_entity_id_to_text.sql`. **Deferred to next session:** `POST /api/upload` and `GET /api/photos/[type]/[id]` proxy. Permission-management (Drive sharing per staff/subject) explicitly out of scope for v1 — server-only access model, staff view via app not direct Drive.
-- ⏳ **Phase 4** — Students + notes (incl. CLI import script)
-- ⏳ **Phase 5** — Camps + tasks + attachments
+- 🟡 **Phase 3 (partial)** — Drive wrapper + lazy folder creation done. `POST /api/upload` is now folded into Phase 5B (built with tasks/attachments — the first UI that needs it). `GET /api/photos/[type]/[id]` deferred to v1.1 photo UI. Permission-management explicitly out of scope for v1.
+- 🟡 **Phase 4 (partial)** — Students shipped: roster (`/students`), read-only detail, CLI importer (`scripts/import-students.ts`, reconciling on identity triplet, emits photo report), Hebrew/RTL UI. Notes deferred to Phase 5C (needed camps first). Student edit UI (deactivate + subject change) deferred to Phase 7/8 (needs the homework backfill server function).
+- 🟡 **Phase 5A** — Camps shipped: list grouped by month (`/camps`), read-only detail with placeholder sections for notes-during-camp and camp-scoped tasks, CLI importer (`scripts/import-camps.ts`, reconciling on `(cohort_year, camp_code)`, five-bucket plan with reactivation). Schema addition: `camps.camp_code` + partial unique index. Seed CSV `camps.csv` (14 rows) for 2026 cohort applied.
+- ⏳ **Phase 5B** — Tasks + attachments (includes building `/api/upload` for the first time)
+- ✅ Phase 5C — Notes shipped: `student_notes` upsert via server actions, slot model (§8.4), 
+  camp page notes section (split into "still to write" / "written", mobile-first inline editor), 
+  read-only historical notes on student profile. New shared helper `src/lib/auth/current-staff.ts`. 
+  No new migration required. Hint badge on /camps list deferred.
 - ⏳ **Phase 6** — Hours + camp attendance + XLSX export
 - ⏳ **Phase 7** — Homework submissions (pre-creation server function, subject-change backfill server function)
-- ⏳ **Phase 8** — Admin & staff management
+- ⏳ **Phase 8** — Admin & staff management  ← **next session**
 - ⏳ **Phase 9** — Attendance (`camp_sessions` design + implementation)
 - ⏳ **Phase 10** — PWA polish
 - ⏳ **Phase 11** — Deployment
@@ -576,6 +636,17 @@ Two Postgres helper functions read from `auth.uid()`:
 ---
 
 ## 11. Open questions
+
+**Visual aliveness / dashboard pass (candidate for an upcoming session)**
+Current state: `/` is a debug page ("Signed in as [UUID]"); the rest is tidy but reads as shadcn-starter + content. Three priorities identified, in order of impact:
+
+1. **Replace `/` with a real staff dashboard.** Biggest aliveness win and real daily utility. Draft content: greeting ("Hi [first_name]" — may need `full_name` split or a dedicated `display_name` field), next camp card with countdown, your open tasks (post-5B), notes-still-to-write count, soft cohort stats. Must happen before onboarding the other ~10 staff for real feedback.
+2. **Accent color pass.** Pick a single accent (candidates: deep indigo, warm teal) and retune `--primary` in `globals.css`. Thread through headings, primary buttons, active filter chips, "today"/"upcoming" badges. Nova preset makes this a one-file change.
+3. **Camp card visual distinction.** Colored left-border by `camp_type` (split tinted by subject, study-day by cluster, regular neutral, closing accent); "היום"/"השבוע"/"בעוד X ימים" badge on upcoming camps; hover lift.
+
+Minor polish to bundle in with #2 or #3: lucide icons on section headers; larger H1s with Hebrew-friendly letter-spacing; soft card shadows; proper empty-states (muted icon + one line, not just gray text).
+
+Note: distinct from Phase 10 (PWA polish = service worker, install prompt, offline). This is pre-handoff product feel.
 
 **Attendance & camp sessions (deferred to a dedicated session ~1 month out)**
 - Session creation timing (pre-planned vs ad-hoc)
@@ -585,11 +656,19 @@ Two Postgres helper functions read from `auth.uid()`:
 - Expected vs actual attendance modeling
 - Live "where are they now" view or historical only?
 
+**Camp deactivation with dependent data (revisit during Phase 5B/6/7)**
+Once notes / tasks / attendance days reference a camp, the current unconditional soft-delete on reconcile becomes dangerous — an accidental removal from the CSV would orphan real data (visible in the DB but disconnected from the camp in the UI). Options when we get there: block soft-delete if dependent rows exist, require a `--force` flag, or move to explicit deactivation via admin action rather than reconcile-by-absence. Not urgent for v1 since dependent data doesn't exist yet.
+
+**Cohort query helpers colocation (minor housekeeping)**
+`listCohortYears` and `getCurrentCohortYear` currently live in `src/lib/students/queries.ts` and are cross-imported by camps. If a third consumer appears (staff? attendance?), move them to `src/lib/cohorts/queries.ts`.
+
 **v2 / post-handoff items** (not blocking v1)
 - Admin UI for student CSV import (must-have before dev handoff for the 2027 cohort import).
+- Admin UI for camp CSV import (same reasoning).
+- Manual single-camp create/edit form (only if admins request it — reconciling importer covers most cases).
 - Annual cohort rollover workflow (returning staff → copy photos forward or re-upload).
 - Drive permission reconciliation admin action.
-- Direct-Drive-upload photo reconciliation (filename-convention matcher).
+- Direct-Drive-upload photo reconciliation (filename-convention matcher; teed up by the photo-report CSVs the importers emit).
 
 ---
 
@@ -599,8 +678,19 @@ Two Postgres helper functions read from `auth.uid()`:
 - **Update this file at the end of each session** with new decisions.
 - **Commit often.** Every working milestone = git commit.
 - **Verify version-specific facts by web search**, not from Claude's training data (Next.js APIs, Supabase features, etc.).
-- **Enable Claude memory** in Settings for lightweight cross-session context.
 
 ---
 
-*Last updated: end of Phase 3 code session — Drive wrapper (`src/lib/drive/`) implemented and verified against real Drive + Supabase (six-folder cohort tree created for 2026, IDs cached in `cohorts` row). Two follow-up migrations shipped: explicit API-role grants (needed because "Auto-expose new tables" is off) and `drive_sync_log.entity_id` widened from `uuid` to `text` (cohort/camp-subject entities don't have UUID keys). Task folder placement rule locked in §6. Upload route and photo proxy deferred to next Phase 3 session.*
+*Last updated: end of Phase 5C session — notes shipped. Added slot model to §8.4 defining 
+(student, subject) eligibility pairs per camp type; study-day cluster A/B means everyone's 
+subject_a (resp. subject_b), not a cluster-vs-student-slot semantic. Edit/soft-delete gated 
+to author_id or admin, enforced in server actions (RLS unchanged). Lookup-then-write pattern 
+accepted over ON CONFLICT because authorization needs the existing row. Introduced 
+src/lib/auth/current-staff.ts for the is_admin + instructor_subject lookup reused by queries 
+and actions. Hint badge for camps list deferred — needs an aggregate query (RPC or view) and 
+isn't worth the complexity against a ~10-camp-per-year dataset. Also captured in §11 a 
+visual-aliveness / dashboard pass as a candidate session (dashboard-at-/ is the biggest win 
+and prerequisite for real staff onboarding). Next session: three live options — Phase 5B 
+(tasks + attachments + /api/upload), Phase 8 (admin & staff management, unblocks inviting 
+the real team), or the visual pass (dashboard-first). Pick based on which blocker matters 
+most: real file workflows, real users, or real first-impression.*
